@@ -519,7 +519,7 @@
       <div class="nav">
         <button id="tProb">Problems</button><button id="tPat">Patterns</button
         ><button id="tInt">Interview</button><button id="tRel">Related</button
-        ><button id="tRev">Revise</button><button id="tCodeSearch">Code</button
+        ><button id="tRev">Revise</button><button id="tQuiz">Quiz</button><button id="tCodeSearch">Code</button
         ><button id="tCp">Contests</button>
       </div>
       <div id="pv">
@@ -661,6 +661,7 @@
         </div>
         <div id="kl"></div>
       </div>
+      <div id="quizv" hidden></div>
       <div id="codev" hidden>
         <div class="sub" id="cc" style="margin-bottom: 10px"></div>
         <div class="cbar">
@@ -3497,6 +3498,268 @@
         }
         return upd;
       }
+
+      /* ---- Quiz: self-graded questions built from your solutions. Only Got it / Missed is stored (this browser only) ---- */
+      const QZ_KEY = "dsa-tracker-quiz",
+        QZ_N = 5;
+      const qzLoad = () => {
+        try {
+          return JSON.parse(localStorage.getItem(QZ_KEY)) || {};
+        } catch {
+          return {};
+        }
+      };
+      const qzSave = (o) => {
+        try {
+          localStorage.setItem(QZ_KEY, JSON.stringify(o));
+        } catch {}
+      };
+      const qzHash = (s) => {
+        let x = 5381;
+        for (let k = 0; k < s.length; k++) x = ((x << 5) + x + s.charCodeAt(k)) | 0;
+        return (x >>> 0).toString(36);
+      };
+      const qzT = (v) => (typeof v === "string" ? v.trim() : "");
+      let qz = null; // the quiz in progress, or null
+
+      // every question your problems can currently support; a problem missing a field just skips that type
+      function qzBuild() {
+        const out = [];
+        P().forEach((p) => {
+          const add = (type, label, q, a, extra) =>
+            out.push({ key: p.id + "|" + type + (extra || ""), p, type, label, q, a });
+          if (qzT(p.pattern))
+            add(
+              "pattern",
+              "Pattern",
+              "Which pattern solves this problem, and what in the statement points to it?",
+              qzT(p.pattern) + (qzT(p.cue) ? "\n\n" + qzT(p.cue) : ""),
+            );
+          if (qzT(p.time) && qzT(p.space))
+            add(
+              "complexity",
+              "Complexity",
+              "What are the time and space complexity of your solution, and why?",
+              "Time: " + qzT(p.time) + "\nSpace: " + qzT(p.space) + (qzT(p.approach) ? "\n\n" + qzT(p.approach) : ""),
+            );
+          if (qzT(p.brute))
+            add(
+              "brute",
+              "Brute force",
+              "What is the brute-force approach, and what makes it slow or awkward?",
+              qzT(p.brute) + (qzT(p.bottleneck) ? "\n\nBottleneck: " + qzT(p.bottleneck) : ""),
+            );
+          if (qzT(p.insight))
+            add("insight", "Key insight", "What is the key insight that improves on the brute force?", qzT(p.insight));
+          if (qzT(p.edge))
+            add("edge", "Edge cases", "Which edge cases should you check before calling this done?", qzT(p.edge));
+          const rel = (Array.isArray(p.related) ? p.related : []).filter((x) => qzT(x));
+          if (rel.length)
+            add("related", "Related", "Which problems use the same idea or are the natural next step?", rel.join("\n"));
+          (Array.isArray(p.interview) ? p.interview : []).forEach((x) => {
+            if (x && qzT(x.q) && qzT(x.a))
+              add("interview", x.kind || "Interview", qzT(x.q), qzT(x.a), "|" + qzHash(qzT(x.q)));
+          });
+        });
+        return out;
+      }
+
+      // weighted random, without repeats: due / Red / Yellow problems and questions you missed come up more;
+      // questions you just got right come up less; a quiz spreads over problems and question types
+      function qzPick(pool, stats, n) {
+        const now = Date.now(),
+          DAY = 864e5,
+          perP = {},
+          perT = {},
+          chosen = [],
+          left = pool.slice();
+        const base = (c) => {
+          const st = stats[c.key];
+          let w = 1;
+          const rc = revCat(c.p);
+          if (rc === "due") w += 2;
+          else if (rc === "soon") w += 1;
+          if (c.p.recall === "Red") w += 1.5;
+          else if (c.p.recall === "Yellow") w += 0.75;
+          if (!st) w += 1;
+          else if (st.last === "m") w += 3;
+          else {
+            const d = (now - (st.t || 0)) / DAY;
+            w *= d < 2 ? 0.1 : d < 14 ? 0.5 : 1;
+          }
+          return w;
+        };
+        while (chosen.length < n && left.length) {
+          const ws = left.map((c) => base(c) * Math.pow(0.3, perP[c.p.id] || 0) * Math.pow(0.5, perT[c.type] || 0));
+          let r = Math.random() * ws.reduce((a, b) => a + b, 0),
+            k = 0;
+          while (k < ws.length - 1 && r >= ws[k]) r -= ws[k++];
+          const c = left.splice(k, 1)[0];
+          chosen.push(c);
+          perP[c.p.id] = (perP[c.p.id] || 0) + 1;
+          perT[c.type] = (perT[c.type] || 0) + 1;
+        }
+        return chosen;
+      }
+
+      function renderQuiz() {
+        if (tab !== "quiz" || qz) return; // a quiz in progress is left alone
+        qzHome();
+      }
+      function qzHome() {
+        const root = $("#quizv"),
+          pool = qzBuild(),
+          stats = qzLoad(),
+          n = Math.min(QZ_N, pool.length);
+        const missed = pool.filter((c) => stats[c.key] && stats[c.key].last === "m").length;
+        root.replaceChildren(
+          pool.length
+            ? h(
+                "div",
+                { class: "item", style: "cursor:default" },
+                h("div", { class: "row" }, h("span", { class: "t" }, "Quiz")),
+                h(
+                  "div",
+                  { class: "sub", style: "margin:6px 0 12px" },
+                  n +
+                    " questions at a time from your own solutions · " +
+                    pool.length +
+                    " questions across " +
+                    new Set(pool.map((c) => c.p.id)).size +
+                    " problems" +
+                    (missed ? " · " + missed + " missed last time" : ""),
+                ),
+                h("button", { class: "p", onclick: qzStart }, "Start " + n + " questions"),
+                h(
+                  "div",
+                  { class: "sub", style: "margin-top:10px" },
+                  "Think of your answer, reveal it, then mark Got it or Missed. Keys: Space shows the answer, 1 = Got it, 2 = Missed.",
+                ),
+              )
+            : h(
+                "div",
+                { class: "empty" },
+                "No questions yet. Questions are built from each problem's pattern, complexity, brute force, insight, edge cases, related problems and interview Q&A.",
+              ),
+        );
+      }
+      function qzStart() {
+        const pool = qzBuild();
+        if (!pool.length) return;
+        qz = { qs: qzPick(pool, qzLoad(), QZ_N), i: 0, revealed: false, res: [], done: false };
+        qzShow();
+      }
+      function qzEnd() {
+        qz = null;
+        qzHome();
+      }
+      function qzShow() {
+        const root = $("#quizv"),
+          s = qz,
+          c = s.qs[s.i];
+        root.replaceChildren(
+          h(
+            "div",
+            { class: "row" },
+            h("span", { class: "sub", style: "flex:1" }, "Question " + (s.i + 1) + " of " + s.qs.length),
+            h("button", { onclick: qzEnd }, "End quiz"),
+          ),
+          h(
+            "div",
+            { class: "item", style: "cursor:default;margin-top:10px" },
+            h(
+              "div",
+              { class: "row" },
+              h("span", { class: "badge" }, c.label),
+              h("span", { class: "t" }, c.p.title),
+              h("button", { onclick: () => view(c.p.id) }, "Open problem"),
+            ),
+            h("p", { class: "qtext" }, c.q),
+            s.revealed
+              ? h(
+                  "div",
+                  {},
+                  h("div", { class: "ans" }, h("p", { class: "n", style: "white-space:pre-wrap;margin:0" }, c.a)),
+                  h(
+                    "div",
+                    { class: "row", style: "margin-top:12px" },
+                    h("button", { class: "p", onclick: () => qzGrade(true) }, "Got it"),
+                    h("button", { onclick: () => qzGrade(false) }, "Missed"),
+                  ),
+                )
+              : h(
+                  "button",
+                  {
+                    class: "p",
+                    onclick: () => {
+                      s.revealed = true;
+                      qzShow();
+                    },
+                  },
+                  "Show answer",
+                ),
+          ),
+        );
+      }
+      function qzGrade(ok) {
+        const s = qz;
+        if (!s || s.done) return;
+        const c = s.qs[s.i],
+          st = qzLoad(),
+          e = st[c.key] || { got: 0, miss: 0 };
+        if (ok) e.got++;
+        else e.miss++;
+        e.last = ok ? "g" : "m";
+        e.t = Date.now();
+        st[c.key] = e;
+        qzSave(st);
+        s.res.push({ c, ok });
+        if (s.i + 1 < s.qs.length) {
+          s.i++;
+          s.revealed = false;
+          qzShow();
+        } else qzSummary();
+      }
+      function qzSummary() {
+        const s = qz,
+          root = $("#quizv"),
+          got = s.res.filter((r) => r.ok).length;
+        s.done = true;
+        root.replaceChildren(
+          h(
+            "div",
+            { class: "item", style: "cursor:default" },
+            h("div", { class: "row" }, h("span", { class: "t" }, "Done: " + got + " of " + s.res.length + " Got it")),
+            ...s.res.map((r) =>
+              h(
+                "div",
+                { class: "row sub", style: "margin-top:8px;align-items:flex-start" },
+                h("b", { style: "color:var(" + (r.ok ? "--easy" : "--hard") + ")" }, r.ok ? "✓" : "✗"),
+                h("span", { style: "flex:1" }, r.c.label + " · " + r.c.p.title + " — " + r.c.q),
+                h("button", { onclick: () => view(r.c.p.id) }, "Open"),
+              ),
+            ),
+            h(
+              "div",
+              { class: "row", style: "margin-top:14px" },
+              h("button", { class: "p", onclick: qzStart }, "Another " + QZ_N),
+              h("button", { onclick: qzEnd }, "Back"),
+            ),
+          ),
+        );
+      }
+      document.addEventListener("keydown", (e) => {
+        if (tab !== "quiz" || !qz || qz.done || $("#ovr").children.length) return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || "")) return;
+        if (!qz.revealed && (e.key === " " || e.key === "Enter")) {
+          e.preventDefault();
+          qz.revealed = true;
+          qzShow();
+        } else if (qz.revealed && e.key === "1") qzGrade(true);
+        else if (qz.revealed && e.key === "2") qzGrade(false);
+      });
+
       function render() {
         if (!ready) return;
         $("#tProb").className = tab === "problems" ? "on" : "";
@@ -3505,12 +3768,14 @@
         $("#tRel").className = tab === "related" ? "on" : "";
         $("#tRev").className = tab === "revise" ? "on" : "";
         $("#tCodeSearch").className = tab === "code" ? "on" : "";
+        $("#tQuiz").className = tab === "quiz" ? "on" : "";
         $("#pv").hidden = tab !== "problems";
         $("#patv").hidden = tab !== "patterns";
         $("#intv").hidden = tab !== "interview";
         $("#relv").hidden = tab !== "related";
         $("#revv").hidden = tab !== "revise";
         $("#codev").hidden = tab !== "code";
+        $("#quizv").hidden = tab !== "quiz";
         const A = P();
         const topics = [
           ...new Set(A.map((i) => i.topic).filter(Boolean)),
@@ -3607,6 +3872,7 @@
         renderRevise();
         renderCode();
         renderCp();
+        renderQuiz();
       }
       function card(i) {
         return h(
@@ -4450,6 +4716,10 @@
         tab = "code";
         render();
         $("#cq").focus();
+      };
+      $("#tQuiz").onclick = () => {
+        tab = "quiz";
+        render();
       };
       $("#tCp").onclick = () => {
         tab = "contests";
